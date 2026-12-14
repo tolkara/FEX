@@ -698,7 +698,9 @@ public:
 
   FEXCore::CPUID::ARMFeatureRegisters GetCPUIDFeatureRegisters() const {
     uint64_t CTR = 0;
-#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
+    // Not on arm64 Darwin (the build with FEX_TEB_TSD_OFFSET): reading CTR_EL0 there ends the process with an
+    // illegal instruction. The value only feeds FEX's own CPUID leaf, which then reports zero.
+#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && !defined(FEX_TEB_TSD_OFFSET)
     __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
 #endif
 
