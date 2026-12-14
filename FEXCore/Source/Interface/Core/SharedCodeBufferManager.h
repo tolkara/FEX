@@ -132,6 +132,7 @@ private:
   fextl::shared_ptr<CodeBuffer> Latest;
 
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+  size_t InitialCodeSize {};
 
   bool NameJITBuffers {true};
   size_t MaxCodeSize;

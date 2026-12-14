@@ -396,6 +396,9 @@ if (ENABLE_FEX_ALLOCATOR)
   if (MINGW AND FEX_TEB_TSD_OFFSET)
     # rpmalloc tells threads apart by NtCurrentTeb(), which mingw reads from x18.
     target_compile_options(rpmalloc PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/Source/Windows/include/TEBFromTSD.h)
+    # Every thread's heap reserves address space a span at a time; a WoW64 process's
+    # threads would otherwise reserve 256 MiB each, more than a bounded host can give.
+    target_compile_definitions(rpmalloc PRIVATE "SPAN_SIZE=(16 * 1024 * 1024)" "LARGE_PAGE_SIZE_SHIFT=24")
   endif()
 elseif (NOT MINGW)
   message (STATUS

@@ -265,7 +265,7 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
 }
 
 void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {
-  if (!MonoBackpatcherDetectionPending) {
+  if (!MonoBackpatcherDetectionPending || !Thread) {
     return;
   }
 

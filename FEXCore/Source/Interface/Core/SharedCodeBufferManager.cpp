@@ -59,6 +59,8 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
 
   FEX_CONFIG_OPT(MaxCodeBufferSize, MAXCODEBUFFERSIZE);
   MaxCodeSize = std::clamp<size_t>(MaxCodeBufferSize, INITIAL_CODE_SIZE >> 20, MAX_CODE_SIZE >> 20) << 20;
+  FEX_CONFIG_OPT(InitialCodeBufferSize, INITIALCODEBUFFERSIZE);
+  InitialCodeSize = std::clamp<size_t>(size_t(InitialCodeBufferSize) << 20, INITIAL_CODE_SIZE, MaxCodeSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
@@ -85,6 +87,8 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 #endif
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  static int Count;
+  LogMan::Msg::IFmt("code buffer {} of {} MiB", ++Count, Size >> 20);
 
   Latest = Buffer;
 
@@ -95,7 +99,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+    AllocateNew(InitialCodeSize);
   }
   return Latest;
 }

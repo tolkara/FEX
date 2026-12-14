@@ -918,6 +918,19 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   auto* Context = Ptrs->ContextRecord;
   auto* Exception = Ptrs->ExceptionRecord;
   auto Thread = GetTLS().ThreadState();
+  if (!Thread) {
+    // One of Wine's own threads, which never runs x86 code (an I/O worker writing into guest memory, say): only faults
+    // that need no thread state can be ours, such as a write to a page holding translated code.
+    if (Exception->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+      return false;
+    }
+    const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+    if (OvercommitTracker && OvercommitTracker->HandleAccessViolation(FaultAddress)) {
+      return true;
+    }
+    std::scoped_lock Lock(ThreadCreationMutex);
+    return InvalidationTracker->HandleRWXAccessViolation(nullptr, Context->Pc, FaultAddress);
+  }
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
 
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {

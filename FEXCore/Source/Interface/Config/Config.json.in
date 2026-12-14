@@ -27,6 +27,16 @@
           "rather than a larger one. For hosts whose executable memory is a small fixed pool."
         ]
       },
+      "InitialCodeBufferSize": {
+        "Type": "uint32",
+        "Default": "16",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "First code buffer in MiB, 16 up to MaxCodeBufferSize. A host whose executable memory is a small",
+          "fixed pool starts at the size it can afford instead of growing to it, which leaves the smaller",
+          "buffers allocated on the way alive for as long as any thread still uses them."
+        ]
+      },
       "EnableCodeCachingWIP": {
         "Type": "bool",
         "Default": "false",

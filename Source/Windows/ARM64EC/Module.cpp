@@ -53,6 +53,7 @@ $end_info$
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <type_traits>
 #include <mutex>
 #include <optional>
@@ -91,6 +92,12 @@ uint64_t WineNtContinueSyscallId;
 uint64_t WineNtAllocateVirtualMemorySyscallId;
 uint64_t WineNtProtectVirtualMemorySyscallId;
 uint64_t WineNtRaiseExceptionSyscallId;
+
+// Where Wine maps KUSER_SHARED_DATA when the host cannot place it at its fixed address (arm64 macOS has no memory below
+// 4GB), or 0 if it is at the fixed address. Guest code that reads the fixed address directly faults and is served from here.
+constexpr uintptr_t UserSharedDataAddress = 0x7ffe0000;
+constexpr uintptr_t UserSharedDataSize = 0x1000;
+uintptr_t RelocatedUserSharedData;
 
 NTSTATUS NtContinueNative(ARM64_NT_CONTEXT* NativeContext, BOOLEAN Alert);
 NTSTATUS NtAllocateVirtualMemoryNative(HANDLE, PVOID*, ULONG_PTR, SIZE_T*, ULONG, ULONG);
@@ -348,6 +355,14 @@ bool InitSyscalls() {
 
   FillNtDllLUTs(NtDll);
   PatchCallChecker();
+
+  using GetUserSharedDataFn = const void*(__cdecl*)();
+  if (const auto GetUserSharedData = reinterpret_cast<GetUserSharedDataFn>(GetProcAddress(NtDll, "__wine_get_user_shared_data"))) {
+    const auto Address = reinterpret_cast<uintptr_t>(GetUserSharedData());
+    if (Address != UserSharedDataAddress) {
+      RelocatedUserSharedData = Address;
+    }
+  }
   return true;
 }
 
@@ -382,6 +397,98 @@ static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT&
     FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc, &Context.X0, IsJIT);
   Context.Pc += Result.value_or(0);
   return Result.has_value();
+}
+
+// Performs a JIT load from the fixed KUSER_SHARED_DATA address out of Wine's relocated copy of the page, then steps over
+// it. Covers the load forms the JIT emits for guest memory reads: single loads with an unsigned or unscaled immediate or
+// a register offset, their acquire and RCpc variants, for GPRs and SIMD&FP registers, and pairs with a signed offset.
+static bool HandleUserSharedDataRead(ARM64_NT_CONTEXT& Context, uint64_t FaultAddress) {
+  if (!RelocatedUserSharedData || FaultAddress - UserSharedDataAddress >= UserSharedDataSize) {
+    return false;
+  }
+
+  const uint32_t Instr = *reinterpret_cast<const uint32_t*>(Context.Pc);
+  const uint32_t Size = Instr >> 30;
+  const uint32_t Opc = (Instr >> 22) & 0b11;
+  const uint32_t Registers[2] = {Instr & 0x1f, (Instr >> 10) & 0x1f};
+  uint64_t Address = FaultAddress;
+  uint32_t Bytes {};
+  uint32_t Count = 1;
+  bool Vector {};
+  bool Signed {};
+  bool Signed32 {};
+
+  if ((Instr & 0x3B00'0000) == 0x3900'0000 || (Instr & 0x3B20'0C00) == 0x3800'0000 || (Instr & 0x3B20'0C00) == 0x3820'0800) {
+    // LDR (unsigned immediate), LDUR, LDR (register)
+    Vector = Instr & (1U << 26);
+    if (Vector) {
+      if (!(Opc & 1) || ((Opc & 2) && Size != 0)) {
+        return false;
+      }
+      Bytes = (Opc & 2) ? 16 : (1U << Size);
+    } else {
+      if (Opc == 0 || (Size == 3 && Opc != 1) || (Size == 2 && Opc == 3)) {
+        return false;
+      }
+      Bytes = 1U << Size;
+      Signed = Opc != 1;
+      Signed32 = Opc == 3;
+    }
+  } else if ((Instr & 0x3FFF'FC00) == 0x08DF'FC00 || (Instr & 0x3FFF'FC00) == 0x38BF'C000) {
+    // LDAR, LDAPR
+    Bytes = 1U << Size;
+  } else if ((Instr & 0x3F20'0C00) == 0x1900'0000 && Opc != 0) {
+    // LDAPUR, LDAPURS
+    if ((Size == 3 && Opc != 1) || (Size == 2 && Opc == 3)) {
+      return false;
+    }
+    Bytes = 1U << Size;
+    Signed = Opc != 1;
+    Signed32 = Opc == 3;
+  } else if ((Instr & 0x3FC0'0000) == 0x2940'0000 || (Instr & 0x3FC0'0000) == 0x2D40'0000) {
+    // LDP, LDPSW (signed offset)
+    Vector = Instr & (1U << 26);
+    if (Size == 3) {
+      return false;
+    }
+    Bytes = Vector ? (4U << Size) : ((Size & 2) ? 8 : 4);
+    Signed = !Vector && Size == 1;
+    Count = 2;
+    const uint32_t Rn = (Instr >> 5) & 0x1f;
+    const int64_t Imm7 = static_cast<int32_t>(Instr << 10) >> 25;
+    Address = (Rn == 31 ? Context.Sp : Context.X[Rn]) + Imm7 * Bytes;
+  } else {
+    return false;
+  }
+
+  if (Address - UserSharedDataAddress > UserSharedDataSize - Bytes * Count) {
+    return false;
+  }
+
+  const auto* Source = reinterpret_cast<const uint8_t*>(RelocatedUserSharedData + (Address - UserSharedDataAddress));
+  for (uint32_t i = 0; i < Count; ++i) {
+    if (Vector) {
+      __uint128_t Value {};
+      memcpy(&Value, Source + i * Bytes, Bytes);
+      reinterpret_cast<__uint128_t*>(Context.V)[Registers[i]] = Value;
+    } else {
+      uint64_t Value {};
+      memcpy(&Value, Source + i * Bytes, Bytes);
+      if (Signed) {
+        const uint32_t Shift = 64 - Bytes * 8;
+        Value = static_cast<uint64_t>(static_cast<int64_t>(Value << Shift) >> Shift);
+        if (Signed32) {
+          Value &= 0xffff'ffff;
+        }
+      }
+      if (Registers[i] != 31) {
+        Context.X[Registers[i]] = Value;
+      }
+    }
+  }
+
+  Context.Pc += 4;
+  return true;
 }
 
 static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, CONTEXT& Context) {
@@ -911,6 +1018,12 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 
     if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), NativeContext->X,
                                                        reinterpret_cast<__uint128_t*>(NativeContext->V), &NativeContext->Pc)) {
+      return true;
+    }
+
+    if (Exception->ExceptionInformation[0] == 0 && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) &&
+        Exception::HandleUserSharedDataRead(*NativeContext, FaultAddress)) {
+      LogMan::Msg::DFmt("Handled KUSER_SHARED_DATA read: fault: {:X}", FaultAddress);
       return true;
     }
 

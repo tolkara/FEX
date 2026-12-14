@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <iterator>
 #include <windef.h>
+#include <windows.h>
 #include <winternl.h>
 #include <wine/debug.h>
 #include <rpmalloc/rpmalloc.h>
@@ -28,6 +29,56 @@ BOOL DllMainCRTStartup(HMODULE Handle, DWORD Reason, LPVOID Reserved) {
 }
 }
 namespace {
+// Keep rpmalloc's span alignment without retaining an equally large padding
+// reservation for every span. This matters on hosts with a bounded VM budget.
+void* MapAllocatorPages(size_t Size, size_t Alignment, size_t* Offset, size_t* MappedSize) {
+  MEM_ADDRESS_REQUIREMENTS Requirements {};
+  Requirements.Alignment = Alignment;
+#ifndef _M_ARM64EC
+  SYSTEM_BASIC_INFORMATION Info {};
+  if (NtQuerySystemInformation(SystemEmulationBasicInformation, &Info, sizeof(Info), nullptr)) {
+    return nullptr;
+  }
+  Requirements.LowestStartingAddress = reinterpret_cast<void*>(Info.HighestUserAddress & ~(Info.AllocationGranularity - 1));
+#endif
+  MEM_EXTENDED_PARAMETER Parameter {};
+  Parameter.Type = MemExtendedParameterAddressRequirements;
+  Parameter.Pointer = &Requirements;
+  void* Address = nullptr;
+  SIZE_T AllocationSize = Size;
+  if (NtAllocateVirtualMemoryEx(NtCurrentProcess(), &Address, &AllocationSize, MEM_RESERVE | MEM_TOP_DOWN,
+                                PAGE_READWRITE, &Parameter, 1)) {
+    return nullptr;
+  }
+  *Offset = 0;
+  *MappedSize = AllocationSize;
+  return Address;
+}
+
+void CommitAllocatorPages(void* Address, size_t Size) {
+  SIZE_T AllocationSize = Size;
+  if (NtAllocateVirtualMemory(NtCurrentProcess(), &Address, 0, &AllocationSize, MEM_COMMIT, PAGE_READWRITE)) {
+    __fastfail(7);
+  }
+}
+
+void DecommitAllocatorPages(void* Address, size_t Size) {
+  SIZE_T AllocationSize = Size;
+  if (NtFreeVirtualMemory(NtCurrentProcess(), &Address, &AllocationSize, MEM_DECOMMIT)) {
+    __fastfail(7);
+  }
+}
+
+void UnmapAllocatorPages(void* Address, size_t Offset, size_t) {
+  Address = static_cast<char*>(Address) - Offset;
+  SIZE_T AllocationSize = 0;
+  if (NtFreeVirtualMemory(NtCurrentProcess(), &Address, &AllocationSize, MEM_RELEASE)) {
+    __fastfail(7);
+  }
+}
+
+rpmalloc_interface_t AllocatorPages {MapAllocatorPages, CommitAllocatorPages, DecommitAllocatorPages, UnmapAllocatorPages};
+
 template<typename TFuncIt, typename... TArgs>
 void RunFuncArray(TFuncIt Begin, TFuncIt End, TArgs... Args) {
   for (auto It = Begin; It != End; It++) {
@@ -40,7 +91,7 @@ void RunFuncArray(TFuncIt Begin, TFuncIt End, TArgs... Args) {
 
 namespace FEX::Windows {
 void InitCRTProcess() {
-  rpmalloc_initialize(nullptr);
+  rpmalloc_initialize(&AllocatorPages);
 
   auto GNUCtorBegin = &__CTOR_LIST__[1];
   auto GNUCtorEnd = GNUCtorBegin;
