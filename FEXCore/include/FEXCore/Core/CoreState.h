@@ -286,6 +286,11 @@ struct alignas(64) CPUState {
   // Follows encoding of the TI bit in segment selector encoding.
   constexpr static uint32_t SEGMENT_ARRAY_INDEX_GDT = 0;
   constexpr static uint32_t SEGMENT_ARRAY_INDEX_LDT = 1;
+#ifdef FEX_GUEST_ADDRESS_WINDOW
+  // A windowed 32-bit guest's descriptor table, kept in the CPU state: the JIT reads it without a guest memory
+  // access (the tables are host memory). Upstream allocates the table in the frontend instead.
+  gdt_segment private_gdt[32] {};
+#endif
 };
 static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
 static_assert(std::is_standard_layout_v<CPUState>, "This needs to be standard layout");
